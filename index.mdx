@@ -1,133 +1,74 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
-icon: 'star'
+title: "FoldDB: deterministic state machine database"
+description: "FoldDB is a replicated database where the log is the source of truth and all state is fold(log). Built in Zig with strict serializable isolation."
 ---
 
-## Setting up
+FoldDB is a replicated, deterministic state machine database written in Zig. Its central idea is simple: the log is the only source of truth, and storage is just a cache of `fold(log)` — a pure function applied to every committed entry in sequence order. This design makes crash recovery, replication, and deterministic testing natural consequences of the architecture rather than bolt-on features.
 
-Get your documentation site up and running in minutes.
-
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
-
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Build FoldDB from source and run your first query in minutes
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="Configuration" icon="gear" href="/configuration">
+    Full config reference: storage, replication, auth, and S3
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="Core concepts" icon="book" href="/concepts/log-and-fold">
+    Understand the log-as-source-of-truth model and how fold works
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="Wire protocol" icon="network-wired" href="/reference/wire-protocol">
+    Binary protocol spec: frames, message kinds, and connection lifecycle
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## How FoldDB works
 
-Everything you need to create world-class documentation.
+Every mutation enters the system as a `TxnIntent` — a fully resolved, parameterized block of SQL. The sequencer assigns it a globally unique sequence number, replicates the ordering decision via Raft, then writes the intent to the partition log. Executors fold the log: they read committed entries in sequence order and apply mutations to an LSM-structured storage layer. Storage is a materialized cache of all committed mutations up to a given sequence number.
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
+<CardGroup cols={2}>
+  <Card title="Compiled transactions" icon="bolt" href="/concepts/transactions">
+    Atomic SQL blocks registered once, executed without BEGIN/COMMIT
   </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
+  <Card title="SQL layer" icon="database" href="/concepts/sql-layer">
+    Parse, type-check, plan, and hash queries before execution
   </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
+  <Card title="Authentication" icon="lock" href="/operations/auth">
+    Token-based auth derived offline via HMAC-SHA256
   </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
+  <Card title="Replication" icon="server" href="/operations/replication">
+    Multi-node Raft replication with linearizable commit guarantees
   </Card>
-</Columns>
+</CardGroup>
 
-## Make your content agent ready
+## Key properties
 
-Make your docs work for humans and AI agents alike.
+<CardGroup cols={2}>
+  <Card title="Strict serializability" icon="shield-check" href="/concepts/log-and-fold">
+    One global sequence number; no wall clocks inside fold
+  </Card>
+  <Card title="Change data capture" icon="bell" href="/internals/cdc">
+    Push CDC subscriptions with credit-based flow control
+  </Card>
+  <Card title="S3 snapshot support" icon="cloud" href="/operations/storage-and-s3">
+    Optional S3 integration for snapshots and log truncation
+  </Card>
+  <Card title="Deterministic simulation" icon="flask" href="/internals/simulation">
+    Reproducible fault injection testing with seeded PRNG
+  </Card>
+</CardGroup>
 
-<Columns cols={2}>
-  <Card
-    title="Prompt component"
-    icon="robot"
-    href="/agent-ready/prompt"
-  >
-    Embed shareable AI prompts readers can copy or open in Cursor.
-  </Card>
-  <Card
-    title="Visibility"
-    icon="eye"
-    href="/agent-ready/visibility"
-  >
-    Show different content to humans and agents reading your docs.
-  </Card>
-  <Card
-    title="Contextual menu"
-    icon="bolt"
-    href="/agent-ready/contextual"
-  >
-    Give readers one-click access to Claude, ChatGPT, Cursor, and more.
-  </Card>
-  <Card
-    title="AI coding tools"
-    icon="wand-magic-sparkles"
-    href="/ai-tools/claude-code"
-  >
-    Set up Claude Code, Cursor, or Windsurf with Mintlify's skill.
-  </Card>
-</Columns>
+## Reference
 
-## Need inspiration?
-
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+<CardGroup cols={2}>
+  <Card title="CLI reference" icon="terminal" href="/reference/cli">
+    foldb serve, gen-secret, and add-user commands
+  </Card>
+  <Card title="Config reference" icon="sliders" href="/reference/config-reference">
+    All configuration fields with defaults and validation rules
+  </Card>
+  <Card title="Error codes" icon="triangle-exclamation" href="/reference/error-codes">
+    Wire protocol error codes and their meanings
+  </Card>
+  <Card title="Type system" icon="shapes" href="/reference/type-system">
+    TypedValue encoding: scalars, vectors, structs, and maps
+  </Card>
+</CardGroup>

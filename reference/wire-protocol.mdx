@@ -1,0 +1,328 @@
+---
+title: "FoldDB wire protocol: frames, streams, and messages"
+description: "How FoldDB's binary TCP protocol works on port 7432 — frame layout, multiplexed streams, TLS upgrade, auth, query operations, and CDC subscriptions."
+---
+
+FoldDB speaks a custom binary protocol over TCP on port 7432. It supports multiplexed streams so many requests can be in-flight on a single connection, optional TLS, and push CDC subscriptions so you receive change events without polling.
+
+All integer fields are **little-endian** unless noted otherwise.
+
+## Frame format
+
+Every message is a frame. A frame has a fixed 16-byte base header, an optional 16-byte trace extension, and a variable-length payload.
+
+### Base header (16 bytes)
+
+```
+ 0                   1                   2                   3
+ 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
+┌───────────────────────────────────────────────────────────────────┐
+│                                                                   │
+│                        stream_id  (u64)                           │  bytes 0–7
+│                                                                   │
+├───────────────────────────────────────────────────────────────────┤
+│                       payload_len  (u32)                          │  bytes 8–11
+├───────────────────────────────────┬───────────────┬───────────────┤
+│           version  (u16)          │   kind  (u8)  │  flags  (u8)  │  bytes 12–15
+└───────────────────────────────────┴───────────────┴───────────────┘
+```
+
+| Field | Type | Offset | Description |
+|---|---|---|---|
+| `stream_id` | u64 | 0 | Multiplexing identifier. |
+| `payload_len` | u32 | 8 | Payload bytes after the full header, not counting the 16-byte trace extension. |
+| `version` | u16 | 12 | Protocol version. Currently `1`. |
+| `kind` | u8 | 14 | Message kind (see [Message kinds](#message-kinds)). |
+| `flags` | u8 | 15 | Bitfield (see [Flags](#flags)). |
+
+`max_frame_payload_size` is negotiated in `Hello` (default **16 MiB**, compile-time hard cap **64 MiB**). The server checks `payload_len` against the cap before allocating any memory. Frames that exceed the cap receive `Error(FrameTooLarge, Fatal)` and the connection closes.
+
+## Flags
+
+The flags byte is a bitfield in the base header.
+
+| Bit | Name | Meaning |
+|---|---|---|
+| 0 | `MORE` | More frames follow on this stream in this direction. |
+| 1 | `FINAL` | Last frame on this stream in this direction. |
+| 2 | `COMPRESSED` | Payload is zstd-compressed. |
+| 3 | `TRACE` | 16-byte trace_id extension is present after the base header. |
+| 4–7 | — | Reserved; must be zero on send. |
+
+`MORE` and `FINAL` are mutually exclusive — setting both is a protocol error. Stream 0 frames never carry `MORE` or `FINAL`; those bits must be zero on stream 0 because stream 0 messages are self-terminating by `kind`.
+
+When `TRACE` is set, bytes 16–31 carry a `[16]u8` trace_id in W3C format. `payload_len` excludes this extension. The on-wire order is:
+
+```
+[16 B header][16 B trace_id, uncompressed (if TRACE)][payload_len B payload, compressed (if COMPRESSED)]
+```
+
+The server echoes the trace_id on all response frames for the same `stream_id`.
+
+## TLS upgrade
+
+Before any framing, you can upgrade the connection to TLS.
+
+1. Send the 4-byte magic `FDBT` (`0x46 0x44 0x42 0x54`).
+2. The server replies `Y` (`0x59`) to accept or `N` (`0x4E`) to decline.
+3. On `Y`, complete the TLS handshake. All subsequent framing runs inside TLS.
+
+If you skip the upgrade on a server that requires TLS, the server sends `Error(TlsRequired, Fatal)`.
+
+## Connection lifecycle
+
+<Steps>
+  <Step title="TLS upgrade (optional)">
+    Send `FDBT`; server replies `Y` or `N`. Complete the TLS handshake if accepted.
+  </Step>
+  <Step title="Hello">
+    The server sends a `Hello` frame on stream 0 advertising its version string, supported auth methods, and `max_frame_payload_size`. The `Hello` frame must not exceed 4 KiB.
+  </Step>
+  <Step title="Auth">
+    Send an `Auth` frame on stream 0 with your chosen auth method, your `client_max_frame_size`, and credentials if required. The effective server-to-client frame cap is `min(server_max, client_max)`.
+  </Step>
+  <Step title="AuthOk">
+    The server responds with an empty `AuthOk` frame on stream 0. You can now send requests on any stream.
+  </Step>
+  <Step title="Send requests">
+    Open streams by sending `RegisterQuery`, `Execute`, `ReadAt`, or `Subscribe` frames with monotonically increasing stream IDs. Many streams can be open simultaneously.
+  </Step>
+  <Step title="Goodbye">
+    Either side sends an empty `Goodbye` frame on stream 0. The sender closes TCP shortly after; the receiver drains and closes.
+  </Step>
+</Steps>
+
+## Auth methods
+
+| Value | Name | Notes |
+|---|---|---|
+| `0x00` | None | No credentials. Accepted only in open mode (no users configured). |
+| `0x02` | Token | Bearer token derived via HMAC-SHA256. |
+
+`0x01` (Plain) is removed. Servers must not advertise it; clients must not send it. Auth failures produce `Error(AuthFailed, Fatal)` on stream 0.
+
+## Message kinds
+
+| Code | Name | Code | Name |
+|---|---|---|---|
+| `0x01` | Hello | `0x32` | RowsBegin |
+| `0x02` | Auth | `0x33` | RowsBatch |
+| `0x03` | AuthOk | `0x34` | ExecOk |
+| `0x04` | *(reserved)* | `0x40` | Subscribe |
+| `0x05` | Goodbye | `0x41` | CdcEvent |
+| `0x10` | Ping | `0x42` | AckCdc |
+| `0x11` | Pong | `0x43` | Unsubscribe |
+| `0x20` | RegisterQuery | `0x44` | SubscribeAck |
+| `0x21` | Registered | `0x50` | Cancel |
+| `0x30` | Execute | `0xFF` | Error |
+| `0x31` | ReadAt | | |
+
+`0x04` is reserved (formerly AuthError; a candidate for AuthChallenge in future SCRAM-like flows). Any unrecognized kind is a `ProtocolError`.
+
+## Query operations
+
+### RegisterQuery
+
+Send a `RegisterQuery` on a new stream to parse, type-check, and register a SQL query. Registration is idempotent: the same SQL always returns the same hash.
+
+```
+RegisterQuery:  u32 sql_len + sql bytes (UTF-8)
+```
+
+The server responds with `Registered(FINAL)`:
+
+```
+Registered:  [32]u8 query_hash + u8 param_count + param_count × u8 TypeTag
+             + u16 column_count + columns × ColumnDesc
+```
+
+`column_count = 0` for statements that produce no result set.
+
+### Execute
+
+```
+Execute:  [32]u8 query_hash + u16 param_count + params × TypedValue
+```
+
+### ReadAt
+
+Returns the result of a registered query as of a specific sequence number.
+
+```
+ReadAt:  [32]u8 query_hash + u64 at_seq + u16 param_count + params × TypedValue
+```
+
+Returns `Error(SeqNotAvailable)` if `at_seq` has been truncated from storage.
+
+### RowsBegin / RowsBatch / ExecOk flow
+
+For queries that return rows, the server sends:
+
+1. `RowsBegin(MORE)` — column descriptors for the result set.
+2. One or more `RowsBatch(MORE)` — batches of rows. Always `MORE`; never treat the last `RowsBatch` as completion.
+3. `ExecOk(FINAL)` — terminal frame carrying `rows_affected` (u64) and `committed_seq` (u64).
+
+```
+RowsBegin:  u16 column_count + columns × ColumnDesc
+RowsBatch:  u32 row_count + row_count × (column_count × TypedValue)
+ExecOk:     u64 rows_affected + u64 committed_seq
+```
+
+`committed_seq = 0xFFFFFFFFFFFFFFFF` for read-only operations and control-flow responses (e.g., `Unsubscribe` confirmation) — this sentinel value is never a valid sequence number.
+
+## CDC subscriptions
+
+### Subscribe
+
+Open a CDC subscription on a new stream. The server pushes change events as they commit.
+
+```
+Subscribe payload:
+  from_seq:        u64
+  initial_credits: u32
+  scope:           u8   (0x00 = all_tables, 0x01 = filtered)
+
+  // if filtered:
+  filter_count:    u16   (≥ 1; 0 with filtered scope → ProtocolError)
+  filters:         filter_count × TableFilter
+```
+
+```
+TableFilter:
+  kind: u8   (0x00 = by_id → u32 table_id; 0x01 = by_name → u8 name_len + name)
+```
+
+Use `scope = all_tables` to receive mutations from every table. A `filtered` subscribe with `filter_count = 0` is a `ProtocolError`. By-name filters are resolved at subscription time; unknown names return `Error(QueryNotFound)`.
+
+### SubscribeAck
+
+The server sends `SubscribeAck(MORE)` before any `CdcEvent`. It carries resolved `(name → id)` pairs for by-name filters so you can decode `CdcEffect.table_id`.
+
+```
+SubscribeAck:  u16 resolved_count + resolved_count × (u8 name_len + name + u32 table_id)
+```
+
+`resolved_count = 0` when no by-name filters were used. Every server sends `SubscribeAck` in v1; every client must handle it.
+
+### CdcEvent
+
+```
+CdcEvent:  u64 seq + u64 epoch + u32 effect_count + effects × CdcEffect
+```
+
+```
+CdcEffect:
+  table_id:         u32
+  key_len:          u32
+  key:              key_len bytes
+  op:               u8   (0x00=insert, 0x01=update, 0x02=delete)
+  before_col_count: u16  (0 if absent; present for update, delete)
+  before:           before_col_count × TypedValue
+  after_col_count:  u16  (0 if absent; present for insert, update)
+  after:            after_col_count × TypedValue
+```
+
+`before_col_count` and `after_col_count` are column counts, not byte lengths. Updates carry two full column arrays.
+
+### AckCdc
+
+Acknowledge a processed event and optionally grant additional credits.
+
+```
+AckCdc:  u64 acked_seq + u32 add_credits
+```
+
+### Unsubscribe
+
+Send `Unsubscribe(FINAL)` on the subscription stream to close it. The server responds with `ExecOk(FINAL)`.
+
+## Flow control
+
+CDC uses a credit-based flow control model — server to client only.
+
+- The server maintains a `u64` credit counter per subscription, initialised to `initial_credits` from the `Subscribe` frame.
+- The server decrements the counter by 1 for each `CdcEvent` sent and must not send events with zero credits.
+- You increment the counter by sending `AckCdc` with `add_credits > 0`. The counter saturates at 2^64−1.
+- `initial_credits = 0` is valid; the server pauses until you send the first `AckCdc`.
+
+For client-to-server flow, TCP backpressure applies. If you send faster than the server accepts, the server returns `Error(RateLimited)`.
+
+## Complete connection example
+
+```
+C→S  FDBT              (TLS request)
+S→C  Y
+     [TLS handshake]
+
+S→C  Hello  stream=0
+C→S  Auth   stream=0  Token
+S→C  AuthOk stream=0
+
+C→S  RegisterQuery  stream=1
+S→C  Registered     stream=1  FINAL
+
+C→S  Execute   stream=2
+S→C  RowsBegin stream=2  MORE
+S→C  RowsBatch stream=2  MORE
+S→C  ExecOk    stream=2  FINAL
+
+C→S  Subscribe    stream=3  scope=filtered  filter=[by_name "accounts"]
+S→C  SubscribeAck stream=3  MORE           (resolved: "accounts"→42)
+S→C  CdcEvent     stream=3
+S→C  CdcEvent     stream=3
+C→S  AckCdc       stream=3
+C→S  Unsubscribe  stream=3  FINAL
+S→C  ExecOk       stream=3  FINAL
+
+C→S  Goodbye  stream=0
+S→C  Goodbye  stream=0
+```
+
+## Zig implementation types
+
+```zig
+pub const FrameHeader = extern struct {
+    stream_id:   u64,
+    payload_len: u32,
+    version:     u16,
+    kind:        u8,
+    flags:       u8,
+};
+
+// Zig packed structs are LSB-first: more=bit0, final=bit1, compressed=bit2, trace=bit3.
+// On-wire masks: 0x01=more, 0x02=final, 0x04=compressed, 0x08=trace.
+pub const Flags = packed struct(u8) {
+    more:       bool, // bit 0
+    final:      bool, // bit 1
+    compressed: bool, // bit 2
+    trace:      bool, // bit 3
+    _reserved:  u4 = 0,
+};
+
+// Values not listed are ProtocolError. 0x04 reserved (formerly AuthError).
+pub const Kind = enum(u8) {
+    hello         = 0x01,
+    auth          = 0x02,
+    auth_ok       = 0x03,
+    // 0x04 reserved
+    goodbye       = 0x05,
+    ping          = 0x10,
+    pong          = 0x11,
+    register      = 0x20,
+    registered    = 0x21,
+    execute       = 0x30,
+    read_at       = 0x31,
+    rows_begin    = 0x32,
+    rows_batch    = 0x33,
+    exec_ok       = 0x34,
+    subscribe     = 0x40,
+    cdc_event     = 0x41,
+    ack_cdc       = 0x42,
+    unsubscribe   = 0x43,
+    subscribe_ack = 0x44,
+    cancel        = 0x50,
+    err           = 0xFF,
+};
+```
+
+`FrameHeader` is an `extern struct` — ABI-stable with no padding. On little-endian hosts, read it with a single 16-byte `readAll` and `@ptrCast`. The `RowsBatch` zero-copy path writes payload bytes directly from LSM block buffers because storage and wire both use little-endian integers of the same widths.

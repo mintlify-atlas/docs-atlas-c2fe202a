@@ -1,0 +1,93 @@
+---
+title: "SQL in FoldDB: compile-time parsing and type checking"
+description: "Explore how FoldDB's SQL pipeline parses, type-checks, plans, and canonicalizes queries at registration so execution only receives pre-validated plans."
+---
+
+FoldDB's SQL layer is a compile-time pipeline. When you call `register()` or `registerForDb()`, the SQL text passes through lexing, parsing, type checking, planning, and canonicalization — all before any data is touched. The result is a BLAKE3 hash that serves as the stable identifier for that query. Execution dispatches by hash; the executor never sees raw SQL text, only pre-validated plans attached to registered hashes. This architecture eliminates an entire class of runtime errors: if a query reaches the executor, it has already been proven correct against the schema.
+
+## The SQL pipeline
+
+Every registered query travels through these stages in order. A failure at any stage returns an error — nothing partial reaches the executor.
+
+<Steps>
+  <Step title="Lexer">
+    The SQL text is tokenized into a stream of typed tokens defined in `src/sql/token.zig`. Malformed input returns `LexError` immediately.
+  </Step>
+  <Step title="Parser">
+    The token stream is consumed by `src/sql/parser.zig` to produce an AST (`src/sql/ast.zig`). Structural errors return `ParseError`.
+  </Step>
+  <Step title="Type checker">
+    `src/sql/type_checker.zig` annotates every expression with its type and enforces the invariants described below. Violations return `TypeCheckError`.
+  </Step>
+  <Step title="Planner">
+    `src/sql/plan.zig` lowers the typed AST into a logical plan. Column references are resolved to positional indexes at this stage — no late name resolution occurs at evaluation time. Unsupported operations return `PlanError`.
+  </Step>
+  <Step title="Canonicalization">
+    `src/sql/canon.zig` produces a stable byte representation of the plan's structure and type signature, then prepends the 4-byte `db_id`. Formatting differences, whitespace, and alias names are normalized away.
+  </Step>
+  <Step title="QueryHash (BLAKE3)">
+    A BLAKE3 hash is computed over the canonical bytes. This hash is what you pass to `execute()`, `querySelect()`, or `readAt()`. It is the query's permanent identity in the system.
+  </Step>
+</Steps>
+
+## Type checking rules
+
+The type checker enforces five invariants before planning proceeds. These rules eliminate classes of runtime errors that would otherwise surface only at query evaluation time.
+
+- **No `SELECT *`** — all columns must be listed explicitly. This ensures output column names are known at registration time and stored on `RegisteredQuery.output_column_names`.
+- **No implicit type coercions** — every expression must have an exact type match. There is no silent widening or narrowing between integer widths, or between numeric and string types.
+- **Join column references must be qualified** — in any query with a join, column references in `ON`, `WHERE`, and `SELECT` must include the table name or alias to avoid ambiguity.
+- **Functions with side effects are banned from `WHERE`/`HAVING`** — predicates must be pure. A function that modifies state cannot appear in a filter expression.
+- **Nondeterministic functions (`NOW`, `RANDOM`, `UUID_V7`) are banned from `DEFAULT` and `CHECK` constraints** — these functions are resolved at the gateway before the log. Allowing them in schema-level constraints would make the schema itself nondeterministic across replicas.
+
+## Query registration
+
+The primary registration entry points are:
+
+- `registerForDb(sql, db_id, target_schema)` — parse, validate, plan, canonicalize, and return a `QueryHash`
+- `validateQueryForDb(sql, db_id, target_schema)` — validate only, no registration or hash storage
+- `register(sql)` and `validateQuery(sql)` — convenience wrappers that target the default database (`db_id = 1`)
+
+Every registered query is scoped to a database by `db_id`. The 4-byte `db_id` is prepended to the canonical byte stream before hashing. The same SQL text registered against two different databases produces two different hashes; the queries are independent and their lifecycles do not interfere with each other.
+
+<Note>
+  Hash stability is guaranteed across formatting and alias differences: same structure + same types + same `db_id` always produces the same BLAKE3 hash. Registering the same logical query twice returns the same hash without re-processing. Registrations are persisted to the log and replayed on restart, so you never need to re-register after a process restart.
+</Note>
+
+## DDL safety
+
+When you apply a DDL change with `applyDdlForDb`, FoldDB re-validates all registered queries that belong to the affected database before allowing the schema change through:
+
+- **`DROP TABLE`**: any registered query that references the dropped table and no longer type-checks is silently evicted from the registry. Its hash is no longer valid.
+- **All other DDL** (e.g., `ALTER TABLE`, `DROP COLUMN`): if any registered query would fail type checking under the new schema, the DDL is rejected with `SchemaBreakingChange` and no schema change is applied. You must explicitly drop or update the affected queries first.
+
+DDL applied to one database never touches the registered queries of another database. The `schema_seq` counter is bumped on every successful DDL application and stored on each `RegisteredQuery` for auditing purposes.
+
+## WASM modules
+
+When transaction logic exceeds what SQL expressions can capture, you can reference a WASM module by hash from within a transaction body. Modules are validated at registration time via `registerWasm`. The validator enforces determinism by:
+
+- Rejecting nondeterministic opcodes (no NaN-propagating SIMD floats, no threads)
+- Forbidding any host imports outside the `foldb` module whitelist (`read_param`, `write_output`)
+
+The pure-Zig evaluator handles simple scalar functions. Wasmtime FFI integration is scaffolded but not yet wired — complex WASM execution is not currently supported at runtime.
+
+## What the SQL layer does not do
+
+<AccordionGroup>
+  <Accordion title="No query optimization">
+    The planner uses greedy heuristics only. It does not perform cost-based optimization, join reordering, or index selection beyond what the greedy pass discovers. Query performance depends on how you write the SQL.
+  </Accordion>
+  <Accordion title="No inline CTEs or full predicate push-down">
+    Common table expressions are not inlined. Not all predicates are pushed down through joins or subqueries. Complex queries may need to be restructured for acceptable performance.
+  </Accordion>
+  <Accordion title="No transaction isolation enforcement">
+    Isolation — strict serializability — is the sequencer's and executor's responsibility. The SQL layer validates and plans; it does not manage concurrency.
+  </Accordion>
+  <Accordion title="No primary key or foreign key enforcement">
+    Constraint enforcement (primary key uniqueness, foreign key semantics) is handled by storage, not by the SQL layer. The SQL layer type-checks references against the schema but does not evaluate constraint predicates.
+  </Accordion>
+  <Accordion title="No lazy query invalidation">
+    The `schema_seq` stored on each `RegisteredQuery` is informational. The SQL layer does not invalidate queries lazily when their schema falls behind. Breaking DDL is rejected or queries are evicted at DDL apply time — not on the next execution attempt.
+  </Accordion>
+</AccordionGroup>

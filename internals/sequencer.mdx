@@ -1,0 +1,81 @@
+---
+title: "Sequencer: global ordering and Raft replication"
+description: "How the sequencer assigns durable, gap-free sequence numbers, makes epoch decisions, replicates them via Raft, and prevents duplicate processing through idempotency."
+---
+
+The sequencer is the single authority for global ordering. Every mutation enters the system through the sequencer, which assigns it a durable, gap-free `u64` sequence number before anything executes. No two intents ever share a seq; once an EpochDecision is Raft-committed, the assignment is permanent.
+
+## Role
+
+The sequencer:
+
+- Assigns monotonically increasing sequence numbers to transaction intents.
+- Wraps each assignment in a single-entry `EpochDecision`.
+- Replicates the `EpochDecision` through Raft so a majority of nodes have it durably before `awaitCommit()` returns.
+- Writes the intent payload to the assigned partition log after Raft commit.
+
+All replicas observe the same seq assignments because only the `EpochDecision` — not the payload bytes separately — is what Raft replicates. The payload travels inside the serialized `EpochDecision`.
+
+## EpochDecision wire format
+
+Each `EpochDecision` carries exactly one `OrderingEntry` in the current implementation. The `EpochBatcher` type exists for future batching but is not used in the hot path.
+
+```
+epoch_num:    u64 le  (8 bytes)
+entry_count:  u32 le  (4 bytes)
+entries:      [entry_count] × 28 bytes each
+  seq:          u64 le
+  partition:    u32 le
+  client_id:    u64 le
+  client_seq:   u64 le
+entry_kind:   u8
+payload_len:  u32 le  (4 bytes)
+payload:      [payload_len]u8
+```
+
+`epoch_num` is strictly increasing across epochs. An `EpochDecision` is sealed and Raft-replicated before any intent payload is written to a partition log.
+
+## Idempotency
+
+Deduplication is keyed by `(client_id, client_seq_num)`, not payload content.
+
+1. On submit, the sequencer checks the in-memory cache. If the key is found, it returns the cached seq immediately without re-processing.
+2. After seq assignment, the sequencer records the `(client_id, client_seq_num) → seq` mapping.
+3. Periodically, `evictBefore(seq)` removes entries older than a checkpoint to bound memory.
+
+You are responsible for providing a unique `client_id` and a strictly increasing `client_seq_num` per client. The sequencer does not validate these — it trusts the caller.
+
+## Crash recovery
+
+On startup, the sequencer's `runLoop` calls `applyCommitted(raft.commit_index)` before it accepts new submissions. This replays every committed `EpochDecision` and advances `next_seq` to the Raft high-water mark, closing the window where a post-crash restart could reuse a seq from a prior epoch.
+
+`last_applied.bin` records the highest fully-applied Raft index. On replay, partition log writes at or below the recorded index are skipped — partition log writes are idempotent on seq (entries with `oe.seq <= current_seq` are skipped). A crash in the middle of applying an epoch causes that epoch to replay on restart without risk of double-applying.
+
+## Dynamic membership
+
+Use `addNode(node_id, addr)` to propose adding a Raft voter and `removeNode(node_id)` to propose removing one. The peer address is pre-registered in the TCP transport before the proposal so `AppendEntries` RPCs can be sent immediately.
+
+Only one membership change may be in flight at a time (joint consensus rule). Both operations return `NotLeader` if this node is not the Raft leader, or `ConfigChangeInProgress` if another membership change is already in flight.
+
+## Error conditions
+
+| Error | Meaning |
+|---|---|
+| `NotLeader` | This node is not the Raft leader; retry against the leader |
+| `PartitionError` | Partition log write failed |
+| `SerializeError` | `EpochDecision` serialization failed |
+| `ConfigChangeInProgress` | A membership change is already in flight; retry after it commits |
+| `CommitTimeout` | `awaitCommit` hit its deadline (30 s fiber / 100 M spin-yields) without observing `done` |
+
+## Submitting to the sequencer
+
+Call `submitBytes()` with pre-validated, pre-authorized intent bytes. The sequencer treats them as opaque. The call enqueues a `PendingSubmit` onto an MPSC queue and returns a `SubmitHandle`.
+
+Call `SubmitHandle.awaitCommit()` before treating the assignment as durable:
+
+- **Fiber path** (`io` non-null): suspends via `io.sleep(1 ms)` between checks, yielding to other connection fibers during the Raft round-trip.
+- **Spin path** (`io` null): spins with `sched_yield`. Safe only for dedicated threads with no fiber scheduler.
+
+Both paths return `CommitTimeout` after the fixed deadline.
+
+The sequencer owner thread drains the MPSC queue, calls `commitInner`, and signals completion by writing the result and setting `pending.done = true`. All mutable sequencer state is exclusively owned by that thread.

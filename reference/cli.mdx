@@ -1,0 +1,126 @@
+---
+title: "FoldDB CLI reference: serve, gen-secret, add-user"
+description: "Complete reference for the foldb CLI: serve starts the server, gen-secret generates an auth key, and add-user derives user tokens. Includes all flags and example output."
+---
+
+The `foldb` binary provides three commands: `serve` to start the database, `gen-secret` to generate an auth secret, and `add-user` to create user tokens.
+
+## `foldb serve`
+
+Start the database server. All options can also be set via a config file; CLI flags override their config file equivalents.
+
+<ParamField body="--config <path>" type="string">
+  Path to a JSON config file. See the [configuration reference](/reference/config-reference) for all available fields. When omitted, FoldDB starts with defaults: `storage=/var/lib/foldb`, `port=7432`, `node_id=1`.
+</ParamField>
+
+<ParamField body="--storage-dir <path>" type="string">
+  Override the `storage_dir` value from the config file.
+</ParamField>
+
+<ParamField body="--port <port>" type="integer">
+  Override the `listen_port` value from the config file.
+</ParamField>
+
+<ParamField body="-h, --help" type="boolean">
+  Print serve command usage and exit.
+</ParamField>
+
+### Example
+
+```bash
+foldb serve --config config.json
+```
+
+### Startup log output
+
+On a successful start, `foldb serve` prints a single structured info line followed by an optional warning:
+
+```text
+foldb starting: storage=<dir> port=<port> node_id=<id> partitions=<n> peers=<n> auth=<token|open> s3=<enabled|disabled>
+```
+
+If S3 is not configured, a warning follows immediately after:
+
+```text
+S3 is not configured. Snapshots and log truncation are disabled. Recovery requires full log replay from the beginning. See docs/internal/config.md for S3 setup.
+```
+
+## `foldb gen-secret`
+
+Generate a random `auth_secret` and print the config snippet to add. The secret is 32 bytes of random data, base64-encoded.
+
+```bash
+foldb gen-secret
+```
+
+**Example output:**
+
+```text
+Add this to your config:
+  "auth_secret": "dGhpcyBpcyBhIHRlc3Qgc2VjcmV0IGZvciBkb2NzIQ=="
+
+Keep auth_secret secure -- anyone with it can derive valid tokens.
+```
+
+<Note>
+  Run this command once, then paste the printed value into your config file. Anyone with the secret can derive valid tokens for any username and password combination — treat it like a root credential.
+</Note>
+
+<ParamField body="-h, --help" type="boolean">
+  Print gen-secret command usage and exit.
+</ParamField>
+
+## `foldb add-user`
+
+Derive a token for a user and print the config snippet to add. The token is computed as `base64(HMAC-SHA256(auth_secret, name:password))`. Passwords are never stored or transmitted.
+
+<Note>
+  `auth_secret` must already be set in your config before running this command. Run `foldb gen-secret` first if you have not done so.
+</Note>
+
+<ParamField body="--config <path>" type="string" required>
+  Path to the config file containing `auth_secret`.
+</ParamField>
+
+<ParamField body="--name <name>" type="string" required>
+  Username to register.
+</ParamField>
+
+<ParamField body="--password <password>" type="string" required>
+  Password used to derive the token. Not stored anywhere.
+</ParamField>
+
+<ParamField body="-h, --help" type="boolean">
+  Print add-user command usage and exit.
+</ParamField>
+
+### Example
+
+```bash
+foldb add-user --config config.json --name alice --password hunter2
+```
+
+**Example output:**
+
+```text
+Token for 'alice': 4K3gHzLmNpQrStUvWxYzAbCdEfGhIjKl...
+
+Add this entry to your config's "users" array:
+  {"name": "alice", "token": "4K3gHzLmNpQrStUvWxYzAbCdEfGhIjKl..."}
+
+Give the token to the client. It will not be shown again.
+```
+
+<Note>
+  The token is shown only once. Copy it to your config file and share it with the client before closing the terminal.
+</Note>
+
+## Global flags
+
+<ParamField body="-h, --help" type="boolean">
+  Print top-level usage listing all commands and exit.
+</ParamField>
+
+<ParamField body="-V, --version" type="boolean">
+  Print the FoldDB version string and exit.
+</ParamField>

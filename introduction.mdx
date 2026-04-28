@@ -1,0 +1,47 @@
+---
+title: "FoldDB: log-based deterministic state machine database"
+description: "FoldDB treats the append-only log as the sole source of truth. All visible state is a pure fold over that log, cached in an LSM tree for fast reads."
+---
+
+FoldDB is a replicated, deterministic state machine database written in Zig. The central idea is simple: every mutation is an entry in an ordered, append-only log, and all state is computed as `fold(log)` — a pure function whose result is cached in an LSM tree. There are no wall clocks inside the fold, no hidden side channels, and no ambiguity about what the database contains at any sequence number. If you have the log, you can reconstruct any historical state exactly.
+
+## How it works
+
+A client submits a transaction to the **gateway**, which parses and type-checks the SQL, then hands the intent to the **sequencer**. The sequencer assigns a monotonically increasing global sequence number and, in a multi-node cluster, replicates the intent via **Raft** before committing it to the log. The **executor** then applies committed log entries against the **LSM storage** layer, producing the materialized state that reads observe.
+
+```
+client → gateway → sequencer → Raft replication → log
+                                                    ↓
+                                              executor → LSM storage
+```
+
+Because the fold is deterministic and the log is the authoritative record, recovery is always a replay — either from a snapshot uploaded to S3 (fast path) or from the beginning of the log (degraded mode). A node that falls behind can catch up by replaying the log it missed; it will arrive at exactly the same state as every other node.
+
+## Key properties
+
+**Strict serializability.** One global sequence number means there is a single, unambiguous total order over all committed transactions. Reads always observe a consistent prefix of the log.
+
+**Compiled transactions.** Clients register a query hash once (`RegisterQuery`) and execute it by hash thereafter. The gateway validates and plans at registration time; execution paths are hot.
+
+**Change data capture.** Every committed write produces a `CdcEvent` with before/after column values. Subscribers receive events in log order with credit-based backpressure.
+
+**Deterministic simulation testing (DST).** The entire execution path can run under a simulated scheduler and clock, allowing the test suite to replay the same scenario across hundreds of seeds and verify that two independent runs of the same seed produce bit-identical results.
+
+## Current status
+
+Single-node operation is stable. Multi-node replication via the Raft transport is in active development. You can build and run a single-node instance today with no external dependencies beyond Zig 0.16.0.
+
+<CardGroup cols={2}>
+  <Card title="Get started" icon="rocket" href="/quickstart">
+    Build FoldDB from source, create a config file, and run your first transaction in minutes.
+  </Card>
+  <Card title="Log and fold" icon="scroll" href="/concepts/log-and-fold">
+    Understand how the append-only log drives all state and why determinism matters for recovery.
+  </Card>
+  <Card title="Transactions" icon="bolt" href="/concepts/transactions">
+    Learn how queries are registered, executed, and committed with strict serializable isolation.
+  </Card>
+  <Card title="Wire protocol" icon="plug" href="/reference/wire-protocol">
+    Full reference for the binary framing protocol, message types, and CDC subscription flow.
+  </Card>
+</CardGroup>

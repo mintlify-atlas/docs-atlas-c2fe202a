@@ -1,0 +1,95 @@
+{
+  "projectType": "data-platform",
+  "projectName": "FoldDB",
+  "projectDescription": "A replicated, deterministic state machine database written in Zig where the log is the source of truth and all state is derived from fold(log).",
+  "theme": "aspen",
+  "primaryColor": "#f4a41c",
+  "lightColor": null,
+  "darkColor": null,
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "quickstart",
+              "configuration"
+            ]
+          },
+          {
+            "group": "Core Concepts",
+            "pages": [
+              "concepts/log-and-fold",
+              "concepts/transactions",
+              "concepts/sql-layer"
+            ]
+          },
+          {
+            "group": "Operations",
+            "pages": [
+              "operations/auth",
+              "operations/replication",
+              "operations/storage-and-s3",
+              "operations/observability"
+            ]
+          },
+          {
+            "group": "Internals",
+            "pages": [
+              "internals/architecture",
+              "internals/sequencer",
+              "internals/gateway",
+              "internals/cdc",
+              "internals/simulation"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Reference",
+        "groups": [
+          {
+            "group": "Protocol",
+            "pages": [
+              "reference/wire-protocol",
+              "reference/error-codes",
+              "reference/type-system"
+            ]
+          },
+          {
+            "group": "Configuration",
+            "pages": [
+              "reference/config-reference",
+              "reference/cli"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Log-as-source-of-truth: all state is fold(log), making storage a pure deterministic cache",
+    "Strict serializable isolation with a single global sequence number — no wall clocks inside fold",
+    "Compiled (not interactive) transactions — registered SQL blocks execute atomically in one sequencer round-trip",
+    "Raft-based replication for multi-node deployments with linearizable commit guarantees",
+    "Change Data Capture (CDC) with push subscriptions and credit-based flow control",
+    "Deterministic simulation testing (DST) with reproducible fault injection across hundreds of seeds",
+    "LSM tree storage with optional S3 object store for snapshots and log truncation",
+    "Custom binary wire protocol on TCP port 7432 with multiplexed streams and optional TLS"
+  ],
+  "publicApiSurface": [
+    "foldb serve --config <path>",
+    "foldb gen-secret",
+    "foldb add-user --config <path> --name <name> --password <password>",
+    "Gateway.register(sql) / registerForDb(sql, db_id)",
+    "Gateway.execute(hash, params)",
+    "Gateway.querySelect(hash, params)",
+    "Gateway.readAt(hash, params, seq)",
+    "Gateway.applyDdl(sql) / applyDdlForDb(sql, db_id)",
+    "Wire protocol: RegisterQuery, Execute, ReadAt, Subscribe, AckCdc, Unsubscribe, Cancel",
+    "CDC Subscribe with scope=all_tables or filtered by table name/id"
+  ]
+}

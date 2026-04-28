@@ -1,0 +1,151 @@
+---
+title: "Authenticate connections to FoldDB with tokens"
+description: "Configure token-based authentication so every client connection presents a verifiable credential derived offline — without storing or transmitting passwords."
+---
+
+FoldDB uses token-based authentication derived offline via HMAC-SHA256. Passwords are never stored on the server and never transmitted over the wire. The server stores only the pre-derived token; the derivation secret (`auth_secret`) is used once at enrollment time and never again at runtime.
+
+## Open mode vs enforced mode
+
+Whether authentication is enforced depends entirely on the `users` array in your config:
+
+- **Open mode** — `users` is empty (or omitted). The server accepts all connections. Both `None` and `Token` auth methods are advertised; no credential is checked.
+- **Enforced mode** — `users` is non-empty. The server advertises only `Token`. Every connection must present a token that matches an entry in the `users` list. Connections that send no token, or a token that does not match, are closed immediately with `AuthFailed`.
+
+There is no partial enforcement — you cannot open access to some clients while requiring tokens from others.
+
+## Set up auth
+
+<Steps>
+  <Step title="Generate an auth_secret">
+    Run this once when setting up a new node. You must have an `auth_secret` in
+    your config before enrolling any users.
+
+    ```sh
+    foldb gen-secret
+    ```
+
+    Output:
+
+    ```
+    Add this to your config:
+      "auth_secret": "dGhpcyBpcyBhIDMyLWJ5dGUgc2VjcmV0IGtleXh4eA=="
+
+    Keep auth_secret secure -- anyone with it can derive valid tokens.
+    ```
+
+    Add the printed value to your config JSON:
+
+    ```json
+    {
+      "auth_secret": "dGhpcyBpcyBhIDMyLWJ5dGUgc2VjcmV0IGtleXh4eA=="
+    }
+    ```
+
+    Keep `auth_secret` private. Anyone who holds it can derive valid tokens for
+    any username and password combination.
+  </Step>
+
+  <Step title="Add a user">
+    Run `add-user` once per user. The command reads `auth_secret` from your
+    config file and computes:
+
+    ```
+    token = base64(HMAC-SHA256(key=auth_secret, msg=name + ":" + password))
+    ```
+
+    ```sh
+    foldb add-user --config config.json --name alice --password hunter2
+    ```
+
+    Output:
+
+    ```
+    Token for 'alice': 4K3vQpLmNxRtYwZuJdHsEgBfCiOaVnMkUePqXrTyWs=
+
+    Add this entry to your config's "users" array:
+      {"name": "alice", "token": "4K3vQpLmNxRtYwZuJdHsEgBfCiOaVnMkUePqXrTyWs="}
+
+    Give the token to the client. It will not be shown again.
+    ```
+
+    Copy the printed JSON snippet into the `users` array in your config:
+
+    ```json
+    {
+      "auth_secret": "dGhpcyBpcyBhIDMyLWJ5dGUgc2VjcmV0IGtleXh4eA==",
+      "users": [
+        {"name": "alice", "token": "4K3vQpLmNxRtYwZuJdHsEgBfCiOaVnMkUePqXrTyWs="}
+      ]
+    }
+    ```
+
+    Give the token string to the client operator. It is the only credential the
+    client presents on the wire.
+
+    <Note>
+      Tokens are one-way derivatives. The token cannot be recovered from the
+      config after the fact. If a client loses their token, re-run `add-user`
+      with the same name and password to derive it again, or choose a new
+      password and distribute the new token.
+    </Note>
+  </Step>
+
+  <Step title="Restart the server">
+    Config changes are not hot-reloaded. Restart `foldb serve` for the new
+    `users` entry to take effect.
+
+    ```sh
+    foldb serve --config config.json
+    ```
+
+    Once restarted, the server switches to enforced mode and rejects any
+    connection that does not present a valid token.
+  </Step>
+</Steps>
+
+## Remove a user
+
+There is no CLI command for removal. Edit the config file directly:
+
+1. Open `config.json`.
+2. Delete the `{"name": "...", "token": "..."}` entry from the `users` array.
+3. Restart the server.
+
+The removed user's token is invalid after restart. In-flight connections are
+not terminated; they complete normally, and the client receives `AuthFailed` on
+the next reconnect attempt.
+
+## Rotate auth_secret
+
+<Warning>
+  Rotating `auth_secret` invalidates **all existing tokens** for all users.
+  Every client will be locked out immediately after the server restarts with
+  the new secret. Plan for a maintenance window before proceeding.
+</Warning>
+
+1. Run `foldb gen-secret` to produce a new secret.
+2. Replace `auth_secret` in your config with the new value.
+3. Re-run `foldb add-user` for every user to derive new tokens under the new secret.
+4. Distribute the new tokens to each client operator.
+5. Restart the server.
+
+## Config reference
+
+```json
+{
+  "auth_secret": "<base64 32-byte value from gen-secret>",
+  "users": [
+    {"name": "alice", "token": "<token from add-user>"},
+    {"name": "bob",   "token": "<token from add-user>"}
+  ]
+}
+```
+
+If `auth_secret` is omitted or empty, `foldb add-user` will refuse to run. If
+`users` is omitted or empty, the server starts in open mode.
+
+<Note>
+  Token transport over non-TLS connections is permitted by the protocol but
+  strongly discouraged in production. Use TLS to protect tokens in transit.
+</Note>

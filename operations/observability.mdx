@@ -1,0 +1,95 @@
+---
+title: "Monitor and observe a running FoldDB node"
+description: "Understand what operational signals FoldDB emits at startup and runtime, including the startup log line, S3 warnings, and the in-process metrics subsystem."
+---
+
+FoldDB emits structured log output at startup and maintains an in-process metrics subsystem that instruments each major subsystem. External metric export is not built in — the in-memory data is available for integration but must be pulled out by the caller.
+
+## Startup log output
+
+When you start the server, FoldDB logs a single summary line before accepting connections:
+
+```
+foldb starting: storage={s} port={d} node_id={d} partitions={d} peers={d} auth={s} s3={s}
+```
+
+A concrete example for a single-node, no-auth, no-S3 node:
+
+```
+foldb starting: storage=/var/lib/foldb port=7432 node_id=1 partitions=1 peers=0 auth=open s3=disabled
+```
+
+And for an authenticated three-node cluster with S3 enabled:
+
+```
+foldb starting: storage=/data/foldb port=7432 node_id=1 partitions=4 peers=2 auth=token s3=enabled
+```
+
+The fields are:
+
+| Field | Values | Description |
+|---|---|---|
+| `storage` | path string | Effective storage directory (after any `--storage-dir` override). |
+| `port` | integer | Effective listen port (after any `--port` override). |
+| `node_id` | integer | This node's Raft identity. |
+| `partitions` | integer | Number of data and log partitions. |
+| `peers` | integer | Number of configured Raft peers. `0` = single-node mode. |
+| `auth` | `open` or `token` | `open` = no users configured; `token` = enforced token auth. |
+| `s3` | `enabled` or `disabled` | Whether S3 object storage is fully configured and active. |
+
+Use this line to confirm that the effective configuration matches your intent before the node begins serving traffic.
+
+## S3 not configured warning
+
+If S3 is not configured, FoldDB logs a warning immediately after the startup line:
+
+```
+S3 is not configured. Snapshots and log truncation are disabled.
+Recovery requires full log replay from the beginning.
+See docs/internal/config.md for S3 setup.
+```
+
+This warning is logged on every startup when S3 is absent. It is not an error —
+the node starts and serves traffic normally — but it indicates that the node is
+running in degraded mode. See [Configure FoldDB storage and S3 snapshots](/operations/storage-and-s3)
+for setup instructions.
+
+## In-process metrics
+
+FoldDB's observability subsystem instruments seven domains with structured metrics
+held entirely in memory. No metrics are exported or persisted automatically.
+
+| Domain | Metrics covered |
+|---|---|
+| `LogMetrics` | Append and read rates |
+| `StorageMetrics` | I/O, compaction, block cache |
+| `ExecutorMetrics` | Throughput and lag |
+| `SequencerMetrics` | Progress and epoch sizing |
+| `GatewayMetrics` | Query throughput and nondeterminism resolution |
+| `RaftMetrics` | Replication latency p50/p99/p99.9, leadership |
+| `CdcMetrics` | Event lag, subscription count |
+
+Metric primitives use saturation semantics — counters and gauges saturate at
+their limits rather than overflowing or wrapping.
+
+Histogram percentile queries return exponential bucket upper bounds across
+16 buckets (1 µs to ∞). The mean is computed as `sum_ns / count` and returns
+zero on an empty histogram.
+
+## Distributed tracing
+
+Every transaction intent (`TxnIntent`) is assigned a trace ID at the gateway.
+Spans cover the full path: gateway → sequencer → log → executor. Span
+timestamps use logical ticks rather than wall-clock time, enabling
+deterministic replay in simulation.
+
+The tracer uses a fixed ring buffer that never allocates after initialization.
+When the buffer is full, the oldest spans are silently overwritten — there is
+no overflow notification.
+
+<Note>
+  Metric export to external backends (Prometheus, OpenTelemetry, etc.) is not
+  currently built into FoldDB. The in-process metrics and tracer are available
+  for embedding but require custom integration to expose externally. External
+  observability support is a known gap.
+</Note>

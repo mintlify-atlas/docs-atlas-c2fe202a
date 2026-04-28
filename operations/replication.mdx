@@ -1,0 +1,149 @@
+---
+title: "Set up multi-node Raft replication in FoldDB"
+description: "Configure a FoldDB cluster using Raft consensus for replicated log durability, covering node setup, peer configuration, and failure handling."
+---
+
+FoldDB uses Raft for replicated log durability. Every ordering decision made by the sequencer is replicated across a quorum of nodes before being considered committed. Single-node mode is fully stable and requires no additional configuration. Multi-node Raft transport is in active development.
+
+<Warning>
+  Multi-node Raft transport is in active development. Single-node deployments
+  are stable and recommended for production at this time.
+</Warning>
+
+## How Raft works in FoldDB
+
+The sequencer wraps a `RaftNode` and uses it to replicate `EpochDecision` entries across cluster members. Before the sequencer considers an ordering decision committed, a majority of nodes must have durably recorded it in their logs.
+
+Key guarantees:
+
+- **Safety**: Once an entry is committed, it is never overwritten. A majority of nodes have durably recorded it.
+- **Monotonic commit index**: The commit index never decreases.
+- **Single leader per term**: At most one leader exists in any given term within a quorum. Followers and candidates reject proposals and redirect callers to the current leader.
+- **Log consistency**: On conflict, a follower truncates its log suffix and re-applies entries from the leader, ensuring all replicas agree up to the commit index.
+
+Raft in FoldDB is a pure state machine — it owns no timers and performs no I/O directly. All side effects (network sends, disk writes) are expressed as `Output` values that the sequencer handles synchronously.
+
+## Configure a cluster
+
+<Steps>
+  <Step title="Assign a unique node_id to each node">
+    Every node in the cluster must have a distinct `node_id`. This identifier
+    is the stable Raft member identity — do not reuse or swap IDs between nodes
+    once the cluster has started, as doing so corrupts term and vote state.
+
+    ```json
+    {
+      "node_id": 1
+    }
+    ```
+
+    Set `node_id` to `1`, `2`, `3`, etc. on each node respectively.
+  </Step>
+
+  <Step title="Add the peers array">
+    Each node's config must list all other cluster members in the `peers`
+    array. Each entry requires the peer's `node_id` (`id`) and its
+    `host:port` address (`addr`). A node must not list itself as a peer.
+
+    The following example shows the config for **node 1** in a three-node
+    cluster:
+
+    ```json
+    {
+      "node_id": 1,
+      "listen_port": 7432,
+      "peers": [
+        {"id": 2, "addr": "10.0.0.2:7432"},
+        {"id": 3, "addr": "10.0.0.3:7432"}
+      ]
+    }
+    ```
+
+    **Node 2** (`10.0.0.2`):
+
+    ```json
+    {
+      "node_id": 2,
+      "listen_port": 7432,
+      "peers": [
+        {"id": 1, "addr": "10.0.0.1:7432"},
+        {"id": 3, "addr": "10.0.0.3:7432"}
+      ]
+    }
+    ```
+
+    **Node 3** (`10.0.0.3`):
+
+    ```json
+    {
+      "node_id": 3,
+      "listen_port": 7432,
+      "peers": [
+        {"id": 1, "addr": "10.0.0.1:7432"},
+        {"id": 2, "addr": "10.0.0.2:7432"}
+      ]
+    }
+    ```
+
+    `partition_count` must be identical across all nodes. A mismatch produces
+    incorrect routing behaviour.
+  </Step>
+
+  <Step title="Tune election and heartbeat timeouts">
+    The defaults work for most local and low-latency deployments. Increase
+    `election_timeout_min_ms` and `election_timeout_max_ms` if your network
+    has higher latency or you observe spurious leader elections.
+
+    ```json
+    {
+      "election_timeout_min_ms": 150,
+      "election_timeout_max_ms": 300,
+      "heartbeat_interval_ms": 50
+    }
+    ```
+
+    Keep `heartbeat_interval_ms` well below `election_timeout_min_ms` so
+    followers receive heartbeats before their election timers fire.
+    `election_timeout_min_ms` must be strictly less than
+    `election_timeout_max_ms`; equal or inverted values are rejected at startup.
+  </Step>
+</Steps>
+
+## Dynamic membership
+
+You can add or remove nodes from a running cluster via the sequencer's
+`addNode` and `removeNode` operations. Membership changes use joint consensus
+(two phases) so there is no gap between the old and new quorum during the
+transition.
+
+Only one membership change can be in flight at a time. Attempting a second
+change before the first is committed is rejected. Wait for the `apply_config`
+output — which signals that transport has been rewired — before issuing another
+change.
+
+## Failure handling
+
+**Leader failure**: Followers detect a missing heartbeat when their election
+timer fires. One follower calls an election, collects a majority of votes, and
+becomes the new leader for a higher term. The cluster is unavailable during
+this window (one election timeout, between 150 ms and 300 ms by default).
+
+**Stale term rejection**: Any Raft message carrying a term lower than the
+receiving node's current term is silently rejected. This prevents old leaders
+from interfering after a new election.
+
+**Log conflict resolution**: When a new leader sends entries to a follower
+whose log diverges, the follower truncates its suffix back to the last
+matching entry and re-applies entries from the leader. No committed entry is
+ever overwritten — truncation only affects entries that were not yet part of a
+committed majority.
+
+## Config fields
+
+| Field | Default | Description |
+|---|---|---|
+| `node_id` | `1` | Unique node identifier. Must be distinct across all cluster members. |
+| `peers` | `[]` | List of peer nodes. Each entry: `{"id": <u64>, "addr": "host:port"}`. Empty = single-node mode. |
+| `election_timeout_min_ms` | `150` | Lower bound for randomised election timeout (ms). |
+| `election_timeout_max_ms` | `300` | Upper bound for randomised election timeout (ms). Must be greater than min. |
+| `heartbeat_interval_ms` | `50` | Leader heartbeat interval (ms). Should be well below `election_timeout_min_ms`. |

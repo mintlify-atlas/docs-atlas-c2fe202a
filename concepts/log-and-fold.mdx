@@ -1,0 +1,67 @@
+---
+title: "The log and fold: FoldDB's append-only storage model"
+description: "Learn how FoldDB's append-only log is the sole source of truth and how storage is a pure deterministic cache rebuilt by replaying that log."
+---
+
+FoldDB is built on one foundational principle: the log is the source of truth, and everything else is a cache. Every committed mutation is recorded as an immutable entry in the partition log, ordered by a globally unique sequence number. Storage — the LSM tree on disk — is simply `fold(log)`: a pure function applied over those entries to produce the current state. If you delete every storage file and replay the log from the beginning, you get byte-for-byte identical data. Nothing is lost, because nothing important lives outside the log.
+
+<Note>
+  Storage is not the source of truth. It is always reconstructible by replaying the committed log entries from the last checkpoint. Treat storage as an acceleration structure, not a record of authority.
+</Note>
+
+## Sequence numbers
+
+Every operation in FoldDB is assigned a single global sequence number — a monotonically increasing `u64` called `seq`. There are no per-table sequences, no per-partition sequences, and no clock-derived identifiers. The sequencer is the sole authority: it assigns `seq` before anything is written to storage, using Raft to replicate the ordering decision across all nodes so every replica observes the same assignment.
+
+A `seq` is gap-free. There are no holes: if seq 41 is committed, seq 42 will be the next committed operation. On startup, the sequencer replays committed Raft entries to advance `next_seq` to the true high-water mark, so a post-crash restart can never reuse a seq from a prior run.
+
+## Determinism
+
+The entire fold is a deterministic function: given the same log entries in the same order, every replica produces the same storage state. This holds even for operations that would normally be nondeterministic in other databases. Functions like `NOW()`, `RANDOM()`, and `UUID_V7()` are resolved exactly once at the gateway before the intent enters the log. The resolved values are stored in the log entry. On replay — whether during crash recovery or replica catch-up — every node uses the pre-resolved values, never re-evaluating the function against the current wall clock or random source.
+
+There are no wall clocks inside the fold. Time and randomness are inputs to the log, not inputs to the executor.
+
+## Storage model
+
+The materialized view of the log is an LSM (log-structured merge) tree. It has three local levels (L0–L2) and an optional remote level (L3) backed by S3-compatible object storage:
+
+- **L0** — unordered, receives memtable flushes.
+- **L1–L2** — key-range partitioned, compacted from L0; each SSTable carries `seq_min`/`seq_max` metadata for fast visibility filtering.
+- **L3 (optional)** — remote object store. When configured, compaction from L2 pushes data to S3. Without L3, snapshots are disabled and the log is never truncated.
+
+Reads use MVCC: `get()` and `scan()` accept a caller-specified `seq` and return the most recent row version where `write_seq <= at_seq`. Writes go through a single `apply(mutations, seq)` call that is committed atomically — no partial writes are observable. Secondary indexes (JSON path and HNSW vector) are kept in sync synchronously within each `apply()` call.
+
+## Mutation pipeline
+
+A write travels through five deterministic stages before any bytes reach disk:
+
+<Steps>
+  <Step title="Client sends intent">
+    The client calls `execute(hash, params)` on the gateway, passing a pre-registered query hash and encoded parameters.
+  </Step>
+  <Step title="Gateway resolves nondeterminism">
+    The gateway resolves `NOW()`, `RANDOM()`, and `UUID_V7()` exactly once, bundles the resolved values into a `TxnIntent`, and runs reconnaissance to compute the read and write partition sets.
+  </Step>
+  <Step title="Sequencer assigns seq (Raft)">
+    The sequencer wraps the intent in an `EpochDecision`, replicates it via Raft, then assigns a globally unique `seq` and writes the intent payload to the appropriate partition log. `awaitCommit()` returns only after the Raft quorum has persisted the ordering decision.
+  </Step>
+  <Step title="Executor reads from log and folds">
+    Each `FoldExecutor` reads committed log entries in `seq` order via `LogMux`, constructs a `ValidatedTxnEntry`, and evaluates the registered query plan against the current storage state.
+  </Step>
+  <Step title="Storage applies mutations atomically">
+    The executor calls `apply(mutations, seq)` on the partition storage. All mutations in the batch commit atomically; secondary indexes are updated in the same call. The `seq` is recorded as the new high-water mark.
+  </Step>
+</Steps>
+
+## Crash recovery
+
+On restart, the executor replays every committed log entry from the last checkpoint:
+
+- **With S3 configured**: recovery starts from the most recent snapshot stored in the object store, then replays only the log entries that follow the snapshot's `seq`.
+- **Without S3**: there are no snapshots and no log truncation. Recovery replays the full log from the beginning. This is acceptable for development but not for production workloads with long-running logs.
+
+The sequencer's own recovery is independent: `applyCommitted(raft.commit_index)` runs before any new submissions are accepted, advancing `next_seq` to the Raft high-water mark and closing the window where a new `seq` could collide with one from a prior run.
+
+<Tip>
+  You can read historical state at any committed `seq` using `readAt(hash, params, seq)`. Because storage preserves MVCC versions, you can query the exact state the database was in at any past sequence number — useful for auditing, debugging, or building time-travel features.
+</Tip>

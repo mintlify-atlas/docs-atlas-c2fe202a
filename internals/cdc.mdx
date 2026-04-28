@@ -1,0 +1,55 @@
+---
+title: "Change data capture: subscribe to FoldDB mutations"
+description: "How CDC streams ordered mutation events to subscribers, what delivery guarantees it provides, how flow control and backpressure work, and what before-images contain."
+---
+
+CDC streams mutation events to subscribers after each committed transaction. It is a post-execution notification mechanism — it observes state changes but does not influence them. Aborted transactions produce no events.
+
+## Delivery guarantees
+
+- **At-least-once in-process**: Every committed transaction produces a `CdcEvent` per matching subscription. Events stay in the ring buffer until you consume them via `next()` and advance the cursor via `ack()`. A consumer that does not call `ack()` may receive the same event again.
+- **At-most-once across restarts**: The ring buffer is not persisted. Events not yet consumed are lost when the process shuts down.
+- **Total ordering within a subscription**: Events are queued in sequence order and dequeued FIFO.
+- **Complete transaction effects**: All mutations from a single committed transaction are batched into one `CdcEvent` containing multiple `CdcEffect` entries. You never see a partial transaction.
+
+## Subscribing
+
+Subscribe using the wire protocol's `Subscribe` frame. Set `scope` to `all_tables` to receive every mutation, or filter by `table_name` / `table_id` to receive only mutations that touch a specific table. You can have up to 256 concurrent subscriptions; exceeding that returns `error.TooManySubscriptions`.
+
+Use `from_seq` in the `Subscribe` frame to resume from a known position. `push()` silently discards any event at or below the subscriber's cursor, so replaying from a slightly stale offset is safe.
+
+## Flow control
+
+The server maintains a `u64` credit counter per subscription:
+
+1. Set `initial_credits` in the `Subscribe` frame to grant the server permission to send that many events before pausing.
+2. Send an `AckCdc` message to add more credits as you consume events.
+3. When the credit counter reaches zero the server pauses delivery for that subscription.
+
+## Backpressure
+
+<Warning>
+  A slow CDC consumer can abort in-flight transactions. Each subscription's ring buffer holds a maximum of 1024 events. If your consumer falls behind and the buffer fills, subsequent `dispatch()` calls return `error.InboxFull`, which propagates as a transaction abort — not just a consumer error. Keep your consumers fast and your `AckCdc` cadence tight.
+</Warning>
+
+Events are never silently dropped. Either your consumer keeps up, or the transaction that would overflow the buffer fails.
+
+## Before-images
+
+Before-images are captured at `seq - 1` (pre-mutation state) before `storage.apply()` runs. The executor calls `capture_before_images()` before the apply and `dispatch()` after a successful apply — this ordering is enforced by the executor and cannot be reordered.
+
+- **Updates and deletes**: produce a before-image containing the row's state before the mutation.
+- **Inserts**: produce a `null` before-image — there is no prior state to capture.
+
+Before-image capture only happens when a `CdcManager` is attached to the executor via `Executor.withCdc()`. When no CDC manager is present, no before-image work is done.
+
+<Note>
+  CDC is in-process only. The network layer polls `sub.next()` and fans events out to connected clients over the wire protocol using `CdcEvent` and `AckCdc` messages.
+</Note>
+
+## Caller responsibilities
+
+- Call `next()` to dequeue events, then call `CdcEvent.deinit()` after consuming each one. The CDC manager does not reclaim event memory.
+- Call `ack(seq)` to advance the cursor and release ring-buffer slots. Events at or below the cursor are skipped on the next push.
+- Persist subscription cursors yourself if you need resumability — CDC does not persist them.
+- Implement idempotent event handling: delivery is at-least-once.

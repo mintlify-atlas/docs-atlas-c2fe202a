@@ -1,0 +1,148 @@
+---
+title: "FoldDB configuration reference: all fields and defaults"
+description: "Complete reference for every FoldDB JSON config field — storage, network, partitioning, Raft replication, S3 snapshots, and token auth — with types, defaults, and validation rules."
+---
+
+FoldDB is configured via a JSON file passed to `foldb serve --config config.json`. All fields are optional; `Config{}` zero-initialized is a valid single-node dev setup.
+
+## Complete config example
+
+```jsonc
+{
+  "storage_dir": "/var/lib/foldb",   // required — where data is stored
+  "node_id": 1,                      // unique integer per node in the cluster
+  "partition_count": 1,              // number of partitions
+  "listen_addr": "0.0.0.0",          // optional, default: 0.0.0.0
+  "listen_port": 7432,               // optional, default: 7432
+  "peers": [],                       // optional — list of peer objects, e.g. [{"id": 2, "addr": "10.0.0.2:7432"}]
+  "max_epoch_size": 10000,           // optional — max transactions per Raft epoch
+  "election_timeout_min_ms": 150,    // optional — Raft election timeout range
+  "election_timeout_max_ms": 300,
+  "heartbeat_interval_ms": 50,       // optional — Raft heartbeat interval
+
+  // S3 — optional, but all five fields are required together or not at all.
+  // Without S3, snapshots and log truncation are disabled; recovery replays
+  // the full log from the beginning. Fine for development, not for production.
+  "s3_endpoint": "http://127.0.0.1:9000",
+  "s3_bucket": "foldb",
+  "s3_access_key": "...",
+  "s3_secret_key": "...",
+  "s3_region": "us-east-1",          // required when S3 is configured
+
+  // Auth — optional. Omitting auth_secret leaves the server open to all connections.
+  // Generate auth_secret with: foldb gen-secret
+  // Add users with: foldb add-user --config config.json --name alice --password hunter2
+  "auth_secret": "...",
+  "users": [
+    { "name": "alice", "token": "..." }
+  ]
+}
+```
+
+## Node identity
+
+<ParamField body="node_id" type="integer" default="1">
+  Unique identifier for this node. Must be distinct across every node in a cluster. Node IDs are stable Raft identifiers — reusing or swapping them corrupts term and vote state.
+</ParamField>
+
+<ParamField body="storage_dir" type="string" default="/var/lib/foldb">
+  Base directory for partition logs and SSTables. All persistent data is written here.
+</ParamField>
+
+<Warning>
+  You cannot change `storage_dir` once data exists under it. Moving the directory without updating the config produces incorrect behaviour.
+</Warning>
+
+## Network
+
+<ParamField body="listen_addr" type="string" default="0.0.0.0">
+  TCP bind address for the client-facing server.
+</ParamField>
+
+<ParamField body="listen_port" type="integer" default="7432">
+  TCP port the server listens on. Must be ≥ 1; FoldDB rejects a value of `0` at startup with `error.InvalidConfig`.
+</ParamField>
+
+## Partitioning
+
+<ParamField body="partition_count" type="integer" default="1">
+  Number of data and log partitions. Sizes internal arrays at startup. Must match across all nodes in the cluster. Must be ≥ 1.
+</ParamField>
+
+<Warning>
+  `partition_count` is fixed at startup. Changing it while data already exists under `storage_dir` produces incorrect behaviour. Plan your partition count before writing any data.
+</Warning>
+
+## Raft replication
+
+<ParamField body="peers" type="object[]" default="[]">
+  Peer nodes for Raft consensus. Each entry is an object with two fields:
+
+  - `id` (`u64`) — must match the `node_id` that peer was started with; must be unique across the cluster
+  - `addr` (`string`) — `"host:port"` address for the peer
+
+  An empty array puts the node in single-node mode with no replication.
+</ParamField>
+
+<ParamField body="max_epoch_size" type="integer" default="10000">
+  Maximum number of intents per sequencer epoch. Controls the granularity of Raft log entries.
+</ParamField>
+
+<ParamField body="election_timeout_min_ms" type="integer" default="150">
+  Lower bound of the Raft election timeout range, in milliseconds. Must be strictly less than `election_timeout_max_ms`.
+</ParamField>
+
+<ParamField body="election_timeout_max_ms" type="integer" default="300">
+  Upper bound of the Raft election timeout range, in milliseconds.
+</ParamField>
+
+<Note>
+  `election_timeout_min_ms` must be strictly less than `election_timeout_max_ms`. FoldDB rejects equal or inverted values at startup with `error.InvalidConfig`.
+</Note>
+
+<ParamField body="heartbeat_interval_ms" type="integer" default="50">
+  Interval at which the Raft leader sends heartbeats to followers, in milliseconds.
+</ParamField>
+
+## S3 snapshot storage
+
+S3 configuration is all-or-nothing: set all five of `s3_endpoint`, `s3_bucket`, `s3_access_key`, `s3_secret_key`, and `s3_region` together, or set none of them.
+
+<Warning>
+  Partial S3 configuration — any combination of fewer than all five fields — is rejected at startup with a clear error. Without S3, snapshots are disabled, the log grows without bound, and recovery requires full log replay from the beginning. This is acceptable for development but not suitable for production.
+</Warning>
+
+<ParamField body="s3_endpoint" type="string">
+  S3 endpoint URL. Accepts `http[s]://host[:port]`. IPv4 only. Examples: `"http://127.0.0.1:9000"`, `"https://s3.example.com"`. HTTPS without an explicit port defaults to 443; HTTP without an explicit port defaults to 80.
+</ParamField>
+
+<ParamField body="s3_bucket" type="string">
+  S3 bucket name where snapshots are uploaded.
+</ParamField>
+
+<ParamField body="s3_access_key" type="string">
+  S3 access key for authentication.
+</ParamField>
+
+<ParamField body="s3_secret_key" type="string">
+  S3 secret key for authentication.
+</ParamField>
+
+<ParamField body="s3_region" type="string" required>
+  AWS signing region (e.g. `"us-east-1"`). Required when S3 is configured; there is no default. FoldDB rejects a missing region at startup with `error.InvalidConfig`.
+</ParamField>
+
+## Authentication
+
+<ParamField body="auth_secret" type="string" default='""'>
+  Server-side HMAC-SHA256 key used by `add-user` to derive user tokens. Never sent over the wire. Generate a value with `foldb gen-secret`. Rotating `auth_secret` invalidates all existing tokens.
+</ParamField>
+
+<ParamField body="users" type="object[]" default="[]">
+  Registered users. Each entry is an object with two fields:
+
+  - `name` (`string`) — username
+  - `token` (`string`) — derived token produced by `add-user`
+
+  An empty array puts the server in open-access mode; all connections are accepted without a token. A non-empty array requires every connection to present a valid token.
+</ParamField>

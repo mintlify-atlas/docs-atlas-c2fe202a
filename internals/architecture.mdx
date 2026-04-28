@@ -1,0 +1,73 @@
+---
+title: "FoldDB architecture: subsystems and data flow"
+description: "A unique overview of how every FoldDB subsystem connects — from client requests through the gateway and sequencer to per-partition execution and LSM storage."
+---
+
+FoldDB is structured as a pipeline of cooperating subsystems. Each subsystem has a single, well-defined responsibility; correctness emerges from the composition. This page traces a mutation from the moment a client submits it to the moment its effects are durable in storage.
+
+## Data flow
+
+<Steps>
+  <Step title="Client">
+    A client sends a DML request (query hash + parameters) to the gateway over the network layer. The network layer is responsible for authentication; the gateway is not.
+  </Step>
+  <Step title="Gateway">
+    The gateway validates the request, resolves nondeterminism (`NOW()`, `UUID_V7()`, `RANDOM()`) exactly once, and runs **reconnaissance** — walking the query plan to determine which storage partitions the transaction will read and write. The resolved values and partition hints are bundled into a `TxnIntent` payload.
+  </Step>
+  <Step title="Sequencer (Raft replication + seq assignment)">
+    The gateway submits the `TxnIntent` bytes to the sequencer via `submitBytes()`. The sequencer wraps it in an `EpochDecision`, replicates it through Raft so a majority of nodes have it durably, then assigns a gap-free monotonically increasing `seq (u64)`. The EpochDecision is written to the assigned partition log only after Raft commit.
+  </Step>
+  <Step title="Partition log">
+    The sequencer writes the intent payload to the correct partition log directory (`log_p0/`, `log_p1/`, …). All replicas observe the same seq assignments because the ordering decision is what Raft replicates — the payload travels inside the `EpochDecision`, not through a separate channel.
+  </Step>
+  <Step title="FoldExecutor (per-partition thread)">
+    Each `FoldExecutor` runs on a dedicated OS thread pinned to a CPU. It polls committed log entries via `LogMux`, validates each entry (CRC check + parameter decode), resolves the query handler, and folds the entry into mutations. For cross-partition transactions, executors exchange row data over an in-process `ExchangeBus` before applying their local slice.
+  </Step>
+  <Step title="Storage (LSM)">
+    The executor calls `storage.apply(mutations, seq)` atomically. Mutations route to the in-memory memtable; when it fills it flushes to L0; compaction cascades to L1, L2, and optionally an L3 object store. Reads use MVCC: a row version is visible if its `write_seq <= at_seq`.
+  </Step>
+</Steps>
+
+## Subsystems
+
+<CardGroup cols={2}>
+  <Card title="Sequencer" href="/internals/sequencer">
+    Global ordering authority. Assigns durable, gap-free sequence numbers, replicates ordering decisions via Raft, and provides idempotency keyed by `(client_id, client_seq)`.
+  </Card>
+  <Card title="Gateway" href="/internals/gateway">
+    Client-facing request boundary. Handles validation, nondeterminism resolution, reconnaissance, and sequencer coordination. The sole external entry point.
+  </Card>
+  <Card title="Change Data Capture" href="/internals/cdc">
+    Post-execution mutation streaming. Captures before-images before `storage.apply()` and delivers ordered `CdcEvent` batches to subscribers after each committed transaction.
+  </Card>
+  <Card title="Deterministic Simulation" href="/internals/simulation">
+    Replaces real clocks, disks, and network I/O with injectable deterministic alternatives. A fixed seed produces identical fault decisions and random values across runs.
+  </Card>
+</CardGroup>
+
+## Partitioning
+
+`partition_count` is fixed at startup and cannot change without a full cluster reseed. Key routing uses:
+
+```zig
+const partition_id = wyhash(0, key) % partition_count;
+```
+
+The `partitionFor(key, N)` helper in `src/storage/partition_util.zig` exposes this formula so both the gateway (reconnaissance) and the executor (exchange routing) compute the same partition ID without holding a `PartitionedStorage` reference.
+
+Each `FoldExecutor` owns exactly one data partition. For SELECTs and `readAt` queries, a `PartitionedStorage` wrapper fans the read out across all partitions and merge-sorts results by key — correctness depends on each partition holding disjoint key ranges by hash mod N.
+
+Log partitions are independent of data partitions. `log_partition_count` (default: equal to `partition_count`) can be tuned independently for write throughput.
+
+## Thread model
+
+| Component | Threading |
+|---|---|
+| Sequencer | Dedicated owner thread (`runLoop`); all mutable sequencer state is exclusively owned by it. Callers submit via an MPSC queue. |
+| FoldExecutor | One dedicated OS thread per data partition, each pinned to a CPU. |
+| Gateway | Coordinates across both; waits for all FoldExecutors to advance past a committed seq before returning to the caller. |
+| ExchangeBus | N×(N−1) directed SPSC lock-free ring buffer channels; no locking between executor threads. |
+
+The sequencer owner thread and FoldExecutor threads never share mutable state directly. The only shared data paths are the MPSC submit queue (sequencer) and the SPSC exchange channels (executors).
+
+For detail on each subsystem, follow the links in the **Subsystems** section above.

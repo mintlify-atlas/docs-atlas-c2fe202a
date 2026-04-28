@@ -1,0 +1,89 @@
+---
+title: "Compiled transactions: atomic SQL without BEGIN/COMMIT"
+description: "Understand why FoldDB has no interactive transactions, how compiled transaction blocks work, and how to model common application patterns."
+---
+
+FoldDB has no `BEGIN`, `COMMIT`, or `ROLLBACK`. This is not an oversight — it is a load-bearing design decision that makes the log-based, deterministic execution model possible. Instead of interactive transactions, FoldDB uses compiled transaction blocks: named, parameterized SQL blocks that are registered once, hashed, and executed atomically as a single sequencer round-trip. Every mutation the database can perform is declared upfront, validated at registration time, and applied in one indivisible operation.
+
+## Why interactive transactions don't work in FoldDB
+
+Interactive transactions require the database to hold open mutable state across multiple client round-trips: buffer writes, track locks or conflicts, and commit or discard when the client says so. That model breaks three things FoldDB depends on.
+
+**Determinism.** Every operation that reaches the storage core must be a fully-resolved, validated intent: all nondeterministic values resolved once at the boundary, all parameters type-checked, all reads and writes declared upfront. An interactive transaction accumulates decisions across round-trips, making it impossible to assign a single stable log entry that can be replayed identically on restart or across replicas.
+
+**Log-based recovery.** The partition log is the source of truth. After a crash, FoldDB replays every committed `txn_intent` entry in order to reconstruct storage state. Each entry is self-contained: it carries the query hash, the encoded parameters, and the already-resolved nondeterministic values. An open interactive transaction has no single log entry — it would need to be checkpointed as partial state, which FoldDB does not do.
+
+**Sequencer ordering.** The sequencer assigns a globally ordered `seq` to each committed operation. A single interactive transaction spanning multiple requests would need to either hold a seq reservation across the network boundary (fragile) or be assigned its seq only at commit time (meaning it can't read its own writes with a stable cursor). Neither fits the model.
+
+## Compiled transactions
+
+A FoldDB transaction is a parameterized block you register once with the gateway. Registration parses, type-checks, plans, and hashes the block. At execution time you pass only the parameters; the entire block executes atomically in a single sequencer round-trip.
+
+```sql
+TRANSACTION (user_id INT64, amount INT64) {
+    UPDATE accounts SET balance = balance - $amount WHERE id = $user_id;
+    UPDATE accounts SET balance = balance + $amount WHERE id = 2;
+    ASSERT (SELECT balance FROM accounts WHERE id = $user_id) >= 0;
+}
+```
+
+Calling `register()` (or `registerForDb()`) with this block returns a BLAKE3 hash. That hash is what you pass to `execute()` along with the encoded parameters. You never send the SQL text again after registration — execution dispatches by hash, not by text.
+
+All mutations in the block are accumulated in memory and applied to storage in one `apply()` call. If any statement fails, or any `ASSERT` evaluates to false, no mutations are applied.
+
+<Note>
+  Query hashes are canonical: the same logical SQL always produces the same BLAKE3 hash regardless of whitespace, formatting, or comment differences. Registering the same logical query twice returns the same hash without re-processing. Registrations are persisted to the log and replayed on restart, so you do not need to re-register after a process restart.
+</Note>
+
+## ASSERT
+
+`ASSERT` is a postcondition, not a guard clause. It runs after all mutations in the block are staged but before they are applied to storage. Critically, it reads the **pre-mutation storage state** — the state as it existed at the start of the block.
+
+Use `ASSERT` to enforce invariants that depend on values you have not changed yet:
+
+```sql
+TRANSACTION (user_id INT64, amount INT64) {
+    UPDATE accounts SET balance = balance - $amount WHERE id = $user_id;
+    ASSERT (SELECT balance FROM accounts WHERE id = $user_id) >= 0;
+}
+```
+
+Here the `ASSERT` reads the balance before the deduction is applied. If the resulting balance would go negative, the assert fails and no mutations reach storage. If you need to assert on the result of a mutation within the same block, you cannot — reads inside a transaction always see the state at the start of the block.
+
+<Warning>
+  An aborted transaction (due to an `ASSERT` failure, a constraint violation, or a missing row) still consumes a sequence number. The `txn_intent` log entry is written and the Raft epoch is committed; the executor simply applies nothing to storage. On log replay, the same abort result is reproduced deterministically and the same nothing is applied. Sequence numbers are not reclaimed.
+</Warning>
+
+## Nondeterminism
+
+When a transaction block references `NOW()`, `RANDOM()`, or `UUID_V7()`, the gateway resolves those values exactly once before serializing the `TxnIntent` into the log. The resolved values travel inside the log entry alongside the parameters. On replay — crash recovery or replica catch-up — every node uses the stored resolved values, never re-evaluating the functions. Two replicas executing the same log entry always see the same `NOW()` value, even if wall clock time has advanced between when the entry was written and when the replica processes it.
+
+Clients may supply pre-resolved overrides; caller-supplied values take precedence over gateway-resolved values.
+
+## Application patterns
+
+FoldDB's compiled transaction model covers every case that traditionally requires interactive transactions. The patterns below map directly from operations in the source documentation.
+
+**Multi-table atomic writes**: put all mutations in a single `TRANSACTION` block with `ASSERT` guards for invariants. Everything in the block commits together or not at all.
+
+**Read-then-write with conflict detection**: use `ASSERT` inside the transaction to verify the precondition you read is still true at commit time. The sequencer serializes all operations, so a conflicting concurrent write will have advanced the relevant row's `seq` past your read point — your `ASSERT` will fail cleanly.
+
+```sql
+TRANSACTION (item_id INT64, expected_version INT64) {
+    UPDATE inventory SET quantity = quantity - 1 WHERE id = $item_id;
+    ASSERT (SELECT version FROM inventory WHERE id = $item_id) = $expected_version;
+}
+```
+
+**Conditional updates**: use a `TRANSACTION` with an `ASSERT` that checks the precondition, then performs the mutation. No separate `SELECT` round-trip is needed:
+
+```sql
+TRANSACTION (account_id INT64, new_email TEXT) {
+    UPDATE users SET email = $new_email WHERE id = $account_id;
+    ASSERT (SELECT COUNT(*) FROM users WHERE email = $new_email) = 1;
+}
+```
+
+**Saga / compensating transactions**: handle at the application layer. FoldDB gives you atomic single-block commits; multi-step workflows with compensations are application logic, not database logic. Each step is a separate registered transaction; your application code handles the result codes and decides whether to proceed or compensate.
+
+Each `execute()` call is one sequencer round-trip with one `seq`. There is no batching of multiple `execute()` calls into a shared sequence number. If you want multiple mutations to be atomic, they must be in a single `TRANSACTION` block — two separate `execute()` calls can be interleaved with other clients' operations between them.

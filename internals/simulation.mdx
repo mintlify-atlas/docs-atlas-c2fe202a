@@ -1,0 +1,71 @@
+---
+title: "Deterministic simulation testing in FoldDB"
+description: "How FoldDB's deterministic simulator replaces real clocks, disks, and network I/O with injectable fakes so the same seed always produces identical fault decisions and results."
+---
+
+FoldDB includes a deterministic simulator for testing distributed behavior without real clocks, disks, or network I/O. Give the simulator a seed and it produces an identical sequence of fault decisions, random values, and time steps every time — no flaky tests, and every discovered bug is reproducible.
+
+## Running simulations
+
+Run the default simulation suite (200 seeds):
+
+```bash
+zig build dst-test
+```
+
+Run a deeper sweep with a custom seed count:
+
+```bash
+zig build dst-test -Ddst-seeds=10000
+```
+
+<Tip>
+  Use a fixed set of seeds in CI for deterministic regression coverage. When a new bug is found in production, add its seed to the fixed set so it can never regress silently.
+</Tip>
+
+## How the simulator works
+
+### SimScheduler
+
+`SimScheduler` owns a seeded [Xoroshiro128](https://en.wikipedia.org/wiki/Xoroshiro128%2B) PRNG and a `u64` nanosecond virtual time counter. The test harness advances time explicitly via `advance(delta_ns)` or `advanceTo(ns)` — there are no real-time ticks.
+
+`chance(p)` with `p ∈ [0.0, 1.0]` is deterministic but stateful: it advances the PRNG on each call. `rangeU64(min, max)` always returns a value in `[min, max]` inclusive. The same seed and call order always produces the same sequence.
+
+### VirtualClock
+
+`VirtualClock` is an injectable `i64` Unix seconds clock that replaces real wall-clock calls in individual subsystems. The test harness advances it independently via `advance(delta_sec)` or sets it absolutely via `setTo(sec)`.
+
+`SimScheduler.virtual_time_ns` and `VirtualClock` are independent abstractions. If you use both in the same test harness, you are responsible for keeping them consistent.
+
+### NetworkSim
+
+`NetworkSim` provides deterministic message drop and delay sampling. Before each outbound message, call `shouldDrop()` — if it returns `true`, discard the message. Call `delayNs()` to sample a delivery delay for scheduling purposes.
+
+`NetworkSim` owns a private `SimScheduler` and is not thread-safe. Do not share a single `NetworkSim` across independent test threads without re-seeding.
+
+### DiskSim
+
+`DiskSim` provides deterministic I/O fault injection. Before each disk operation, call `shouldFault()`. If it returns `true`, the operation should fail. Like `NetworkSim`, `DiskSim` owns a private `SimScheduler`.
+
+Fault decisions must be read **before** the operation. Reading them out of order breaks determinism.
+
+## Reproducibility
+
+The same seed produces:
+
+- Identical `shouldDrop()` decisions across all network operations.
+- Identical `shouldFault()` decisions across all disk operations.
+- Identical `rangeU64` and `chance` values.
+- Identical virtual time advancement.
+
+When the simulator finds a bug, record the seed. Re-running with that seed reproduces the exact fault sequence that triggered it.
+
+## InProcessBus transport
+
+In simulation, Raft nodes communicate through `InProcessBus` rather than `TcpTransport`. All nodes share a single bus instance. Messages are enqueued in-order and delivered via `deliverOne()`, which the simulation driver calls to control delivery order precisely.
+
+Network partitions are simulated by adding node IDs to a drop-set via `partition()`. `healAll()` clears the drop-set. `dropAll()` discards all currently queued messages to simulate sudden loss.
+
+<Note>
+  The simulator does not enforce message ordering or timing beyond what `deliverOne()` gives you, and it does not model CPU or memory resource constraints. It is a unit-level determinism tool, not a replacement for integration tests against real storage or network.
+</Note>

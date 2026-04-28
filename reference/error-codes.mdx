@@ -1,0 +1,67 @@
+---
+title: "FoldDB wire protocol error codes reference"
+description: "All 17 FoldDB wire protocol error codes with their hex values, severities, the conditions that trigger them, and which ones unconditionally close the connection."
+---
+
+FoldDB returns errors as `Error` frames. Each frame carries a `u16` error code, a `u8` severity byte, and two length-prefixed strings: a human-readable message and a detail string with additional context.
+
+## Error frame format
+
+```
+Error:  u16 error_code + u8 severity + u32 msg_len + msg + u32 detail_len + detail
+```
+
+The `severity` byte has two values:
+
+- `0x00` — **Error** (stream-level): terminates the current stream with `FINAL`.
+- `0x01` — **Fatal**: closes the connection and all open streams. No per-stream `FINAL` is sent.
+
+## Error codes
+
+| Code | Name | When it occurs | Fatal? |
+|---|---|---|---|
+| `0x0001` | `ConstraintViolation` | A unique, foreign key, or CHECK constraint failed. | No |
+| `0x0002` | `TypeMismatch` | A parameter's type does not match the registered query's type signature. | No |
+| `0x0003` | `QueryNotFound` | The query hash is not registered; or a table name in `Subscribe` could not be resolved. | No |
+| `0x0004` | `ParseError` | The SQL text was rejected by the parser. | No |
+| `0x0005` | `TypeError` | The type checker rejected the query; also returned when a Decimal scale exceeds 38. | No |
+| `0x0006` | `TransactionAborted` | An `ASSERT` failed or a constraint was violated during execution. | No |
+| `0x0007` | `RetryRequired` | A reconnaissance miss occurred; the gateway normally handles this transparently. | No |
+| `0x0008` | `SeqNotAvailable` | The `at_seq` passed to `ReadAt` has been truncated from storage. | No |
+| `0x0009` | `SchemaConflict` | A schema change broke a registered query. | No |
+| `0x000A` | `AuthFailed` | Credentials were rejected. | Yes |
+| `0x000B` | `PermissionDenied` | The account lacks permission for the requested operation. | Yes |
+| `0x000C` | `ServerError` | An internal server error occurred. Check the detail field for context. | Yes |
+| `0x000D` | `ProtocolError` † | A malformed frame or invalid protocol state was detected. | Always |
+| `0x000E` | `Canceled` | The stream was canceled by a `Cancel` request from the client. | No |
+| `0x000F` | `TlsRequired` | The server requires TLS, or the client attempted credential auth over a non-TLS connection. | Yes |
+| `0x0010` | `RateLimited` | The client is sending faster than the server accepts. | No |
+| `0x0011` | `FrameTooLarge` † | `payload_len` exceeds the negotiated frame cap. | Always |
+
+<Note>
+  `ProtocolError` (0x000D) and `FrameTooLarge` (0x0011) are always Fatal regardless of what the `severity` byte contains. The server closes the connection immediately on either of these errors.
+</Note>
+
+## Severity levels
+
+### Stream-level errors (severity 0x00)
+
+Stream-level errors terminate only the affected stream. The `Error` frame carries `FINAL`, closing the stream. All other open streams on the connection continue normally. You can open a new stream and retry the operation.
+
+### Fatal errors (severity 0x01)
+
+Fatal errors close the entire connection. The server sends the `Error` frame on stream 0 and then closes the TCP connection. No per-stream `FINAL` frames are sent for any open streams — discard their state. You must reconnect from scratch.
+
+## Common scenarios
+
+**Auth failures**
+
+When credentials are rejected, the server sends `Error(AuthFailed, Fatal)` on stream 0 during the auth phase. The connection closes before `AuthOk` is ever sent.
+
+**Query not found**
+
+If you send an `Execute` or `ReadAt` with a hash that has not been registered (or was evicted by a schema change), the server returns `Error(QueryNotFound)` as a stream-level error. Re-register the query with `RegisterQuery` on a new stream, then retry.
+
+**CDC FrameTooLarge**
+
+If a `CdcEvent` exceeds your negotiated frame cap, the server sends `Error(FrameTooLarge, Fatal)` and closes the connection. To recover, reconnect with a larger `client_max_frame_size` in the `Auth` frame, then re-subscribe from `acked_seq + 1` to resume from where you left off without missing events.

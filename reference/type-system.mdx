@@ -1,0 +1,177 @@
+---
+title: "FoldDB type system: TypedValue encoding reference"
+description: "How FoldDB encodes typed values on the wire — all 24 type tags, scalar and complex types, vector element formats, and the little-endian rule with its UUID exception."
+---
+
+FoldDB uses a self-describing `TypedValue` encoding on the wire. Every value is prefixed with a 1-byte `type_tag` followed by type-specific bytes. All multi-byte integers are little-endian — UUID is the sole exception.
+
+```
+TypedValue:  type_tag: u8 + type-specific bytes
+```
+
+`type_tag = 0x00` means null; no further bytes follow.
+
+<Note>
+  All integer types are little-endian. UUID (0x0F) is the only big-endian type — RFC 4122 mandates big-endian byte order.
+</Note>
+
+## Type tags
+
+| Tag | Name | Encoding |
+|---|---|---|
+| `0x00` | Null | (none) |
+| `0x01` | Bool | 1 byte: `0x00` = false, `0x01` = true |
+| `0x02` | Int8 | i8 |
+| `0x03` | Int16 | i16 LE |
+| `0x04` | Int32 | i32 LE |
+| `0x05` | Int64 | i64 LE |
+| `0x06` | UInt8 | u8 |
+| `0x07` | UInt16 | u16 LE |
+| `0x08` | UInt32 | u32 LE |
+| `0x09` | UInt64 | u64 LE |
+| `0x0A` | Float32 | f32 IEEE 754 LE |
+| `0x0B` | Float64 | f64 IEEE 754 LE |
+| `0x0C` | Decimal | u8 scale + i128 LE coefficient |
+| `0x0D` | String | u32 length + UTF-8 bytes |
+| `0x0E` | Bytes | u32 length + raw bytes |
+| `0x0F` | UUID | 16 bytes RFC 4122 **big-endian** |
+| `0x10` | Timestamp | i64 µs since Unix epoch UTC |
+| `0x11` | IntervalMonths | i32 months |
+| `0x12` | IntervalMicros | i64 µs |
+| `0x13` | Json | u32 length + UTF-8 bytes |
+| `0x14` | Vector | u8 element_type + u16 dim + dim × element bytes |
+| `0x15` | Array | u32 count + count × TypedValue |
+| `0x16` | Struct | u16 field_count + field_count × (u8 name_len + name + TypedValue) |
+| `0x17` | Map | u32 count + count × (TypedValue key + TypedValue value) |
+
+## Scalar types
+
+### Null
+
+`type_tag = 0x00`. No further bytes. Represents the absence of a value.
+
+### Bool
+
+1 byte: `0x00` for false, `0x01` for true. No other values are valid.
+
+### Integers
+
+Eight integer types covering signed and unsigned ranges from 8 to 64 bits. All multi-byte integers use little-endian byte order.
+
+| Type | Tag | Range |
+|---|---|---|
+| Int8 | `0x02` | −128 to 127 |
+| Int16 | `0x03` | −32 768 to 32 767 |
+| Int32 | `0x04` | −2 147 483 648 to 2 147 483 647 |
+| Int64 | `0x05` | −2^63 to 2^63−1 |
+| UInt8 | `0x06` | 0 to 255 |
+| UInt16 | `0x07` | 0 to 65 535 |
+| UInt32 | `0x08` | 0 to 2^32−1 |
+| UInt64 | `0x09` | 0 to 2^64−1 |
+
+### Floats
+
+`Float32` (0x0A) and `Float64` (0x0B) use IEEE 754 little-endian encoding.
+
+<Warning>
+  NaN in Float32 or Float64 is rejected. Sending a NaN value results in a `TypeError`.
+</Warning>
+
+### Decimal
+
+Fixed-point decimal with an unsigned scale and a signed 128-bit coefficient.
+
+```
+Decimal:  u8 scale (0–38) + i128 LE coefficient
+```
+
+Value = `coefficient × 10^(−scale)`. The scale must be in the range 0–38; values above 38 return `TypeError`. Numbers requiring a positive exponent that would overflow i128 are not representable.
+
+### Timestamp
+
+```
+Timestamp:  i64 µs since Unix epoch UTC
+```
+
+Negative values represent timestamps before 1970-01-01T00:00:00Z.
+
+## Interval types
+
+| Type | Tag | Encoding | Unit |
+|---|---|---|---|
+| IntervalMonths | `0x11` | i32 LE | Calendar months |
+| IntervalMicros | `0x12` | i64 LE | Microseconds |
+
+`IntervalMonths` and `IntervalMicros` must not be mixed in arithmetic. Use `IntervalMonths` for calendar-based durations (years, months) and `IntervalMicros` for fixed-duration intervals (days, hours, minutes, seconds, microseconds).
+
+## String and Bytes
+
+```
+String:  u32 length + UTF-8 bytes
+Bytes:   u32 length + raw bytes
+Json:    u32 length + UTF-8 bytes
+```
+
+The length field is u32, giving a structural maximum of 4 GiB. In practice, values are bounded by the negotiated frame cap — values larger than the cap cannot be sent over the wire.
+
+## UUID
+
+```
+UUID:  16 bytes RFC 4122 big-endian
+```
+
+UUID is the only type that uses big-endian byte order. RFC 4122 mandates this layout, and UUID bytes are never arithmetically manipulated, so there is no performance cost from the endian mismatch.
+
+## Vector
+
+Vectors are fixed-width dense arrays used for embedding and similarity search workloads.
+
+```
+Vector:  u8 element_type + u16 dim + dim × sizeof(element_type) bytes (LE)
+```
+
+| `element_type` | Type | Bytes per element |
+|---|---|---|
+| `0x00` | f32 | 4 |
+| `0x01` | f64 | 8 |
+| `0x02` | f16 | 2 |
+| `0x03` | bf16 | 2 |
+| `0x04` | int8 | 1 |
+| `0x05` | int16 | 2 |
+
+Maximum dimensions: 65 535 (`dim` is u16). An unrecognized `element_type` returns `ProtocolError`. The `element_type` field is present so new element types can be added without versioning the `Vector` encoding.
+
+## Complex types
+
+### Struct
+
+A Struct encodes named schema fields. Use it for result rows and schema-defined records.
+
+```
+Struct:  u16 field_count + field_count × (u8 name_len + name + TypedValue)
+```
+
+`name_len` is a u8, giving a maximum field name length of 255 bytes. SQL identifiers are limited to 128 bytes. Fields are parsed sequentially in the order they appear.
+
+### Map
+
+A Map encodes arbitrary typed key-value pairs. Use it for dynamic or JSON-like data where the schema is not known ahead of time.
+
+```
+Map:  u32 count + count × (TypedValue key + TypedValue value)
+```
+
+- Null keys are rejected with `ProtocolError`.
+- Duplicate keys are rejected with `ProtocolError`.
+
+Use Struct for schema rows and Map for dynamic data — the distinction is intentional.
+
+### Array
+
+An Array encodes an ordered sequence of heterogeneously typed values.
+
+```
+Array:  u32 count + count × TypedValue
+```
+
+Each element is a full self-describing `TypedValue`, so elements can have different types within the same array.
